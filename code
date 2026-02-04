@@ -1,0 +1,151 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <math.h>
+
+// ---------- USER CONFIG ----------
+const char* SSID = "UW MPSK";
+const char* PASS = "pass";
+
+// Policy params
+const float CHANGE_CM = 10.0;                 // meaningful change threshold
+const uint32_t ACTIVE_WINDOW_MS = 10000;      // keep WiFi on after event (10s)
+const uint32_t NO_EVENT_TO_SLEEP_MS = 30000;  // if quiet for 30s -> sleep
+const uint32_t SLEEP_SECONDS = 30;            // deep sleep duration
+const uint32_t HEARTBEAT_MS = 5UL * 60UL * 1000UL; // 5 minutes
+
+// ---------- HC-SR04 PINS ----------
+const int TRIG_PIN = 3;
+const int ECHO_PIN = 4;
+
+// Power-gating pin (YOU MUST WIRE HC-SR04 VCC to this pin or via transistor)
+const int SENSOR_PWR_PIN = 10;   // change to a valid GPIO you can use
+
+// ---------- STATE ----------
+bool wifiOn = false;
+uint32_t lastEventMs = 0;
+uint32_t lastHeartbeatMs = 0;
+float lastDistance = -1;
+
+// simple debounce/filter
+float lastUploadedDistance = -1;
+
+void sensorOn() {
+  digitalWrite(SENSOR_PWR_PIN, HIGH);
+  delay(200); // let sensor stabilize
+}
+
+void sensorOff() {
+  digitalWrite(SENSOR_PWR_PIN, LOW);
+}
+
+float readDistanceCM() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000); // 30ms timeout
+  if (duration == 0) return -1;
+
+  return (duration * 0.0343f) / 2.0f;
+}
+
+bool wifiConnect(uint32_t timeoutMs = 10000) {
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(SSID, PASS);
+
+  uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+    delay(200);
+  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+void wifiOff() {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  wifiOn = false;
+}
+
+// Replace this with your FirebaseClient upload code
+void sendToFirebase(float distanceCm) {
+  Serial.print("Uploading to Firebase: ");
+  Serial.println(distanceCm);
+}
+
+void goToDeepSleep(uint32_t seconds) {
+  // turn everything off FIRST
+  wifiOff();
+  sensorOff();
+
+  Serial.println("Entering deep sleep...");
+  esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+  delay(50);
+  esp_deep_sleep_start();
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(SENSOR_PWR_PIN, OUTPUT);
+  sensorOn();
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  lastEventMs = millis();
+  lastHeartbeatMs = millis();
+
+  wifiOff(); // start with WiFi OFF
+}
+
+void loop() {
+  float d = readDistanceCM();
+  if (d < 0) {
+    delay(200);
+    return;
+  }
+
+  uint32_t now = millis();
+
+  // meaningful change relative to last *measured* distance
+  bool meaningfulChange = false;
+  if (lastDistance < 0) meaningfulChange = true;
+  else if (fabsf(d - lastDistance) >= CHANGE_CM) meaningfulChange = true;
+
+  bool heartbeatDue = (now - lastHeartbeatMs) >= HEARTBEAT_MS;
+
+  // Optional: reduce noise-triggered uploads by requiring change vs last UPLOADED distance too
+  bool uploadDueToChange = false;
+  if (lastUploadedDistance < 0) uploadDueToChange = true;
+  else if (fabsf(d - lastUploadedDistance) >= CHANGE_CM) uploadDueToChange = true;
+
+  if ((meaningfulChange && uploadDueToChange) || heartbeatDue) {
+    if (!wifiOn) {
+      Serial.println("WiFi ON (event/heartbeat)...");
+      wifiOn = wifiConnect();
+    }
+
+    if (wifiOn) {
+      sendToFirebase(d);
+      lastEventMs = now;
+      if (heartbeatDue) lastHeartbeatMs = now;
+      lastUploadedDistance = d;
+    }
+  }
+
+  // Always update lastDistance (prevents stale comparison weirdness)
+  lastDistance = d;
+
+  if (wifiOn && (now - lastEventMs) > ACTIVE_WINDOW_MS) {
+    Serial.println("WiFi OFF (no recent event)...");
+    wifiOff();
+  }
+
+  if (!wifiOn && (now - lastEventMs) > NO_EVENT_TO_SLEEP_MS) {
+    goToDeepSleep(SLEEP_SECONDS);
+  }
+
+  delay(200);
+}
